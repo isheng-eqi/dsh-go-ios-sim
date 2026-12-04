@@ -1,0 +1,76 @@
+# 真实入口（main.dart）在模拟器里冷启动：验证 Dart 侧真的起来，而不只是 UI 渲染
+name: iOS simulator boot
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/ios-sim-boot.yml'
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: 3.47.7
+  FLUTTER_SHA256: dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e
+  BUNDLE_ID: io.github.ccch1mneyyy.dshgo
+
+jobs:
+  boot:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: 拉取 dsh-go
+        run: |
+          git clone --depth 1 https://github.com/ccch1mneyyy/dsh-Go.git src
+          git -C src log -1 --format='commit %h %s'
+
+      - name: 选 Xcode
+        run: |
+          latest="$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          echo "DEVELOPER_DIR=$latest/Contents/Developer" >> "$GITHUB_ENV"
+          "$latest/Contents/Developer/usr/bin/xcodebuild" -version
+
+      - name: 装 Flutter
+        run: |
+          a="flutter_macos_arm64_${FLUTTER_VERSION}-stable.zip"
+          curl -fsSL -o "$RUNNER_TEMP/$a" "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/$a"
+          echo "${FLUTTER_SHA256}  $RUNNER_TEMP/$a" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/$a" -x 'flutter/bin/cache/artifacts/engine/android-*/*' -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: 解析依赖
+        run: |
+          python3 app/tool/l10n_merge.py --no-gen
+          cd app && flutter pub get --enforce-lockfile && flutter gen-l10n
+
+      - name: 构建真实入口（模拟器 debug）
+        working-directory: src/app
+        run: bash ../tooling/ios/build.sh --simulator --debug
+
+      - name: 冷启动并抓日志
+        run: |
+          udid="$(python3 src/tooling/ios/engine-smoke/pick-simulator.py)"
+          xcrun simctl boot "$udid" || true
+          xcrun simctl bootstatus "$udid"
+          xcrun simctl install "$udid" src/app/build/ios/iphonesimulator/Runner.app
+          mkdir -p "$RUNNER_TEMP/boot"
+          xcrun simctl spawn "$udid" log stream --level debug \
+            --predicate 'process == "Runner"' > "$RUNNER_TEMP/boot/runner-log.txt" 2>&1 &
+          LOGPID=$!
+          xcrun simctl launch "$udid" "$BUNDLE_ID" | tee "$RUNNER_TEMP/boot/launch.txt"
+          for i in 5 15 30 45 60 90; do
+            sleep "$(( i - ${prev:-0} ))"; prev=$i
+            xcrun simctl io "$udid" screenshot "$RUNNER_TEMP/boot/t${i}s.png" || true
+          done
+          kill $LOGPID 2>/dev/null || true
+          xcrun simctl spawn "$udid" log show --last 3m --predicate 'process == "Runner"' > "$RUNNER_TEMP/boot/runner-logshow.txt" 2>&1 || true
+          wc -l "$RUNNER_TEMP/boot/runner-log.txt" "$RUNNER_TEMP/boot/runner-logshow.txt" || true
+
+      - name: 保留现场
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-check
+          path: ${{ runner.temp }}/boot
+          if-no-files-found: warn
