@@ -40,6 +40,7 @@ jobs:
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
 
       - name: 解析依赖
+        working-directory: src
         run: |
           python3 app/tool/l10n_merge.py --no-gen
           cd app && flutter pub get --enforce-lockfile && flutter gen-l10n
